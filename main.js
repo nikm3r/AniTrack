@@ -220,7 +220,22 @@ ipcMain.handle("mal:start-auth", async (_e, { clientId, codeVerifier }) => {
   });
 });
 
+// One instance only: a second copy would fight over port 3000 and the
+// localStorage database, and its window could show empty per-anime settings.
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!gotLock) return;
   try {
     await startServer();
     createWindow();
