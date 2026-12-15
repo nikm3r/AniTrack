@@ -245,6 +245,61 @@ function migrate(db: Database.Database): void {
     console.log("[db] Migrated to schema v4 - rebuilt sync_queue");
   }
 
+  if (current < 5) {
+    // The v3 rename of `anime` → `anime_old` made SQLite rewrite the episodes
+    // foreign key to point at `anime_old`, which was then dropped — so every
+    // insert into `episodes` failed. Rebuild the table with the right reference.
+    const fk = db
+      .prepare(`SELECT "table" AS target FROM pragma_foreign_key_list('episodes') LIMIT 1`)
+      .get() as { target: string } | undefined;
+    if (fk?.target !== "anime") {
+      db.pragma("foreign_keys = OFF");
+      try {
+        db.transaction(() => {
+          db.exec(`
+            CREATE TABLE episodes_new (
+              id              INTEGER PRIMARY KEY AUTOINCREMENT,
+              anime_id        INTEGER NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+              episode_number  INTEGER NOT NULL,
+              title           TEXT,
+              air_date        TEXT,
+              watched         INTEGER NOT NULL DEFAULT 0,
+              watched_at      TEXT,
+              file_path       TEXT,
+              created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+              UNIQUE(anime_id, episode_number)
+            )
+          `);
+          db.exec(`INSERT INTO episodes_new SELECT * FROM episodes WHERE anime_id IN (SELECT id FROM anime)`);
+          db.exec(`DROP TABLE episodes`);
+          db.exec(`ALTER TABLE episodes_new RENAME TO episodes`);
+          db.exec(`CREATE INDEX IF NOT EXISTS idx_episodes_anime ON episodes(anime_id)`);
+        })();
+      } finally {
+        db.pragma("foreign_keys = ON");
+      }
+    }
+    db.exec(`INSERT OR REPLACE INTO schema_version (version) VALUES (5);`);
+    console.log("[db] Migrated to schema v5 (episodes foreign key repaired)");
+  }
+
+  if (current < 6) {
+    // Per-anime torrent search filters, kept in the library instead of the
+    // UI's browser storage.
+    for (const col of ["search_group", "search_quality", "search_keywords"]) {
+      try {
+        db.exec(`ALTER TABLE anime ADD COLUMN ${col} TEXT;`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.toLowerCase().includes("duplicate column name")) {
+          throw new Error(`[db] Migration v6 failed adding column "${col}": ${msg}`);
+        }
+      }
+    }
+    db.exec(`INSERT OR REPLACE INTO schema_version (version) VALUES (6);`);
+    console.log("[db] Migrated to schema v6 (per-anime search filters)");
+  }
+
   // Always ensure queue table exists and is up to date
   migrateQueue(db);
 }

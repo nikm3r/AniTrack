@@ -35,6 +35,9 @@ export interface Anime {
   genres: string[];
   download_path: string | null;
   notes: string | null;
+  search_group?: string | null;
+  search_quality?: string | null;
+  search_keywords?: string | null;
   started_at: string | null;
   completed_at: string | null;
   created_at: string;
@@ -66,6 +69,7 @@ export interface AppSettings {
   player_path: string;
   torrent_client_path: string;
   nickname: string;
+  last_room_id?: string;
   hub_url: string;
   base_folder: string;
   anilist_token: string;

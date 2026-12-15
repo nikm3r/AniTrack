@@ -56,18 +56,15 @@ function guessEpisode(filename: string, totalEpisodes?: number | null): number |
   return null;
 }
 
-function filterKey(titleRomaji: string): string {
-  return `filters_t_${titleRomaji.toLowerCase().replace(/[^a-z0-9]/g, "_")}`;
-}
-function loadFilters(animeId: number, titleRomaji: string): Filters {
-  try {
-    const saved = localStorage.getItem(filterKey(titleRomaji));
-    if (saved) return JSON.parse(saved);
-  } catch { }
-  return { altTitle: "", group: "", quality: "1080p", keywords: "", overridePath: "" };
-}
-function saveFilters(animeId: number, filters: Filters, titleRomaji: string) {
-  localStorage.setItem(filterKey(titleRomaji), JSON.stringify(filters));
+// Per-anime settings live in the library DB (one row per anime).
+function filtersFrom(anime: any): Filters {
+  return {
+    altTitle: anime.alt_title ?? "",
+    group: anime.search_group ?? "",
+    quality: anime.search_quality ?? "1080p",
+    keywords: anime.search_keywords ?? "",
+    overridePath: anime.download_path ?? "",
+  };
 }
 
 // ─── EpisodeFlyout — top-level component so it never unmounts on parent re-render ───
@@ -151,7 +148,7 @@ export default function ContextMenu({ x, y, anime, onClose, onUpdate, onRemove, 
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [hoveredItem, setHoveredItem] = useState<string | null>(null);
   const [showFilters, setShowFilters] = useState(false);
-  const [filters, setFilters] = useState<Filters>(() => ({ ...loadFilters(anime.id, anime.title_romaji), altTitle: (anime as any).alt_title ?? "" }));
+  const [filters, setFilters] = useState<Filters>(() => filtersFrom(anime));
   const [files, setFiles] = useState<ScannedFile[] | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [pos, setPos] = useState({ x: -9999, y: -9999 });
@@ -190,7 +187,8 @@ export default function ContextMenu({ x, y, anime, onClose, onUpdate, onRemove, 
     if (forSync) {
       const ep = guessEpisode(filePath.split("/").pop() || filePath, (anime as any).total_episodes);
       const socket = (window as any).__syncSocket;
-      const roomId = localStorage.getItem("last_room_id");
+      const roomId = await api.get<{ value: string }>("/api/settings/last_room_id")
+        .then(r => r.value).catch(() => "");
       if (socket && roomId) {
         socket.emit("add-to-playlist", {
           roomId,
@@ -218,10 +216,13 @@ export default function ContextMenu({ x, y, anime, onClose, onUpdate, onRemove, 
   };
 
   const handleSaveFilters = async () => {
-    saveFilters(anime.id, filters, anime.title_romaji);
+    const cur = filtersFrom(anime);
     const updates: any = {};
-    if (filters.overridePath !== (anime as any).download_path) updates.download_path = filters.overridePath || null;
-    if (filters.altTitle !== ((anime as any).alt_title ?? "")) updates.alt_title = filters.altTitle || null;
+    if (filters.altTitle !== cur.altTitle) updates.alt_title = filters.altTitle || null;
+    if (filters.overridePath !== cur.overridePath) updates.download_path = filters.overridePath || null;
+    if (filters.group !== cur.group) updates.search_group = filters.group || null;
+    if (filters.quality !== cur.quality) updates.search_quality = filters.quality;
+    if (filters.keywords !== cur.keywords) updates.search_keywords = filters.keywords || null;
     if (Object.keys(updates).length > 0) {
       try {
         await api.patch(`/api/anime/${anime.id}`, updates);
@@ -241,9 +242,8 @@ export default function ContextMenu({ x, y, anime, onClose, onUpdate, onRemove, 
   };
 
   const handleTorrentSearch = () => {
-    const f = loadFilters(anime.id, anime.title_romaji);
-    const title = filters.altTitle || (anime as any).alt_title || anime.title_romaji;
-    const q = [title, f.group, f.quality, f.keywords].filter(Boolean).join(" ");
+    const title = filters.altTitle || anime.title_romaji;
+    const q = [title, filters.group, filters.quality, filters.keywords].filter(Boolean).join(" ");
     onSearchRequest(q);
     onClose();
   };
@@ -431,7 +431,7 @@ export default function ContextMenu({ x, y, anime, onClose, onUpdate, onRemove, 
           className="flex items-center gap-2.5 w-full px-4 py-2.5 text-left text-sm text-zinc-300 hover:bg-white/8 hover:text-zinc-100 transition-colors">
           <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-500" />
           <span className="flex-1">Edit Settings</span>
-          {((anime as any).alt_title || filters.group || filters.overridePath) && (
+          {(filters.altTitle || filters.group || filters.keywords || filters.overridePath) && (
             <span className="text-[10px] text-emerald-500 bg-emerald-500/10 px-1.5 py-0.5 rounded">set</span>
           )}
         </button>

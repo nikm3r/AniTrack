@@ -13,7 +13,7 @@ import type { Anime } from "../types/anime";
 interface PlaylistItem { mediaId: number; title: string; epNum: number; }
 interface RoomData { playlist: PlaylistItem[]; currentIndex: number; readyUsers: Record<string, boolean>; users: string[]; }
 interface ChatMessage { sender: string; text: string; system?: boolean; danger?: boolean; }
-interface Props { anime: Anime[]; settings: any; }
+interface Props { anime: Anime[]; settings: any; onSaveSettings?: (updates: Record<string, string>) => Promise<unknown>; }
 interface SyncStatus {
   active: boolean;
   playerConnected: boolean;
@@ -57,14 +57,16 @@ function guessEpisode(filename: string, totalEpisodes?: number | null): number |
 
 // ─── Join screen ──────────────────────────────────────────────────────────────
 
-function JoinScreen({ onJoin, defaultNickname }: { onJoin: (nickname: string, roomId: string) => void; defaultNickname: string }) {
-  const [nickname, setNickname] = useState(() => localStorage.getItem("sync_nickname") || defaultNickname || "");
-  const [roomId, setRoomId] = useState(() => localStorage.getItem("last_room_id") || "");
+function JoinScreen({ onJoin, defaultNickname, defaultRoomId }: { onJoin: (nickname: string, roomId: string) => void; defaultNickname: string; defaultRoomId: string }) {
+  const [nickname, setNickname] = useState(defaultNickname || "");
+  const [roomId, setRoomId] = useState(defaultRoomId || "");
+
+  // Settings load after the first render — fill the fields in once they arrive.
+  useEffect(() => { if (defaultNickname) setNickname(n => n || defaultNickname); }, [defaultNickname]);
+  useEffect(() => { if (defaultRoomId) setRoomId(r => r || defaultRoomId); }, [defaultRoomId]);
 
   const handleJoin = () => {
     if (!nickname.trim() || !roomId.trim()) return;
-    localStorage.setItem("sync_nickname", nickname.trim());
-    localStorage.setItem("last_room_id", roomId.trim());
     onJoin(nickname.trim(), roomId.trim());
   };
 
@@ -103,7 +105,7 @@ function JoinScreen({ onJoin, defaultNickname }: { onJoin: (nickname: string, ro
 
 // ─── Main SyncWatch ───────────────────────────────────────────────────────────
 
-export default function SyncWatch({ anime, settings }: Props) {
+export default function SyncWatch({ anime, settings, onSaveSettings }: Props) {
   const [isJoined, setIsJoined] = useState(false);
   const [nickname, setNickname] = useState("");
   const [roomId, setRoomId] = useState("");
@@ -243,6 +245,11 @@ export default function SyncWatch({ anime, settings }: Props) {
     roomIdRef.current = room;
     setNickname(nick);
     setRoomId(room);
+    // Remember both in the app's settings (library DB) for next time
+    if (nick !== settings?.nickname || room !== settings?.last_room_id) {
+      const save = onSaveSettings ?? ((u: Record<string, string>) => api.patch("/api/settings", u));
+      save({ nickname: nick, last_room_id: room }).catch(() => {});
+    }
     // Tell server-side SyncEngine to join
     await api.post("/api/sync/join", { roomId: room, username: nick });
     setIsJoined(true);
@@ -295,7 +302,7 @@ export default function SyncWatch({ anime, settings }: Props) {
   const playerConnected = syncStatus?.playerConnected ?? false;
 
   if (!isJoined) {
-    return <JoinScreen onJoin={handleJoin} defaultNickname={settings?.nickname || ""} />;
+    return <JoinScreen onJoin={handleJoin} defaultNickname={settings?.nickname || ""} defaultRoomId={settings?.last_room_id || ""} />;
   }
 
   return (

@@ -190,25 +190,23 @@ router.post("/import-list", async (req: Request, res: Response) => {
         updated_at      = datetime('now')
     `);
 
-    // Save user-set fields BEFORE wiping the table
-    const userFields = db.prepare(
-      `SELECT ${trackerIdCol} as tid, alt_title, download_path, notes FROM anime WHERE ${trackerIdCol} IS NOT NULL`
-    ).all() as { tid: number; alt_title: string | null; download_path: string | null; notes: string | null }[];
-    const userFieldMap = new Map(userFields.map(r => [r.tid, r]));
+    // Existing tracker ids, to count new vs updated entries
+    const existingIds = new Set(
+      (db.prepare(`SELECT ${trackerIdCol} as tid FROM anime WHERE ${trackerIdCol} IS NOT NULL`).all() as { tid: number }[])
+        .map(r => r.tid)
+    );
 
     let synced = 0;
     let updated = 0;
     let newCount = 0;
 
-    // FIX: DELETE is inside the transaction — atomic, no partial state on failure.
-    // FIX: new vs updated determined from pre-delete snapshot, not a SELECT after clearing.
+    // Upsert every entry, then drop only what is no longer on the list. Rows
+    // that stay keep their id and everything the user set on them (alt title,
+    // folder, notes, search filters) and their episodes.
     const importAll = db.transaction(() => {
-      db.prepare("DELETE FROM anime").run();
-
+      const ids: number[] = [];
       for (const entry of entries) {
         const trackerId = Number(entry.trackerId);
-        const wasExisting = userFieldMap.has(trackerId);
-
         const mappedStatus = STATUS_MAP[entry.status] ?? entry.status;
 
         upsert.run(
@@ -229,18 +227,14 @@ router.post("/import-list", async (req: Request, res: Response) => {
           entry.description ?? null,
           entry.averageScore ?? null
         );
-
-        // Restore user-set fields
-        const saved = userFieldMap.get(trackerId);
-        if (saved && (saved.alt_title || saved.download_path || saved.notes)) {
-          db.prepare(
-            `UPDATE anime SET alt_title = ?, download_path = ?, notes = ? WHERE ${trackerIdCol} = ?`
-          ).run(saved.alt_title ?? null, saved.download_path ?? null, saved.notes ?? null, trackerId);
-        }
+        ids.push(trackerId);
 
         synced++;
-        if (wasExisting) { updated++; } else { newCount++; }
+        if (existingIds.has(trackerId)) { updated++; } else { newCount++; }
       }
+      db.prepare(
+        `DELETE FROM anime WHERE ${trackerIdCol} IS NULL OR ${trackerIdCol} NOT IN (SELECT value FROM json_each(?))`
+      ).run(JSON.stringify(ids));
     });
 
     importAll();

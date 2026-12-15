@@ -144,6 +144,7 @@ router.patch("/:id", (req: Request, res: Response) => {
     "status", "score", "progress", "notes", "alt_title", "download_path",
     "started_at", "completed_at", "title_romaji", "title_english",
     "cover_image", "banner_image", "total_episodes", "genres", "description", "average_score",
+    "search_group", "search_quality", "search_keywords",
   ];
 
   const updates: string[] = [];

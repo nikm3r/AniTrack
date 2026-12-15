@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from "react";
+import React, { useState, useCallback, useEffect } from "react";
 import { Monitor, Search, Users, Settings as SettingsIcon, Tv, Compass, CalendarDays } from "lucide-react";
 import { Settings } from "./Settings";
 import { useSettings } from "../hooks/useSettings";
@@ -8,6 +8,7 @@ import TorrentSearch from "./TorrentSearch";
 import SyncWatch from "./SyncWatch";
 import Browse from "./Browse";
 import Schedule from "./Schedule";
+import { migrateLocalStorage } from "../localStorageMigration";
 
 type Tab = "schedule" | "watchlist" | "search" | "browse" | "sync" | "settings";
 
@@ -36,8 +37,16 @@ function NavItem({ active, icon, label, onClick }: {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<Tab>("watchlist");
-  const { settings, loading: settingsLoading, saving, save } = useSettings();
+  const { settings, loading: settingsLoading, saving, save, reload: reloadSettings } = useSettings();
   const animeList = useAnimeList();
+
+  // Once per machine: move what old versions kept in browser storage into the DB
+  useEffect(() => {
+    migrateLocalStorage()
+      .then(changed => { if (changed) { animeList.reload(); reloadSettings(); } })
+      .catch(e => console.error("[migrate] localStorage → DB failed:", e));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [pendingSearch, setPendingSearch] = useState<string | null>(null);
 
   const handleSearchRequest = useCallback((query: string) => {
@@ -120,6 +129,7 @@ export default function App() {
               <SyncWatch
                 anime={animeList.anime}
                 settings={settings}
+                onSaveSettings={save}
               />
             </div>
 
