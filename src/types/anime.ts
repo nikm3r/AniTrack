@@ -70,6 +70,7 @@ export interface AppSettings {
   torrent_client_path: string;
   nickname: string;
   last_room_id?: string;
+  cloud_sync_key?: string;
   hub_url: string;
   base_folder: string;
   anilist_token: string;

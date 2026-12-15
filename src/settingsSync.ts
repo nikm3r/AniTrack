@@ -1,7 +1,12 @@
 // ─── Settings Cloud Sync ──────────────────────────────────────────────────────
-// One encrypted blob per tracker account on the AniTrack hub. The hub asks
-// AniList/MAL whose token it was given before it reads or writes a blob, so
-// nobody else can read or replace it. Tracker tokens are never uploaded.
+// End-to-end encrypted. Two keys are derived on this device from the user's
+// sync key (same on all their devices) and their tracker user id:
+//   - an AES key that encrypts the settings and never leaves the device
+//   - an address key, sent to the hub only to pick where the blob is stored
+// The hub never sees the sync key, the AES key or any tracker token, and
+// nobody can open the cloud copy without the sync key — not even the person
+// running the hub. Losing the sync key means the cloud copy can't be opened;
+// the settings on each device stay as they are.
 //
 // What goes where:
 //   shared  — app settings, per-anime alt title / notes / search filters
@@ -22,6 +27,7 @@ export const LOCAL_ONLY_KEYS = new Set([
   "mal_token_expires_at",
   "device_id",
   "local_storage_migrated",
+  "cloud_sync_key",
 ]);
 
 /** Saved per device in the cloud. */
@@ -34,8 +40,9 @@ export const DEVICE_KEYS = new Set([
 
 export interface CloudAccount {
   tracker: "anilist" | "mal";
-  token: string;
-  username: string;
+  /** Tracker user id — keeps two users with the same sync key apart. */
+  userId: string | number;
+  syncKey: string;
 }
 
 interface AnimeRef {
@@ -61,7 +68,7 @@ interface CloudData {
   };
   devices: Record<string, DeviceEntry>;
 }
-interface Blob { iv: string; data: string }
+interface CipherBlob { iv: string; data: string }
 
 export interface PullResult {
   settings: Record<string, string>;
@@ -69,24 +76,35 @@ export interface PullResult {
   pathsFrom: "this-device" | "same-os" | null;
 }
 
-// ─── Crypto ───────────────────────────────────────────────────────────────────
-// The hub's login check is what keeps the blob private. The encryption only
-// keeps it unreadable at rest; the key scheme is unchanged from v1 so an old
-// cloud backup can still be restored once.
+// ─── Sync key ─────────────────────────────────────────────────────────────────
 
-async function deriveKey(username: string): Promise<CryptoKey> {
-  const enc = new TextEncoder();
-  const keyMaterial = await crypto.subtle.importKey(
-    "raw", enc.encode(`${username}:anitrack-settings-v1`), "PBKDF2", false, ["deriveKey"]
-  );
-  return crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt: enc.encode(username), iterations: 100000, hash: "SHA-256" },
-    keyMaterial,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"]
-  );
+const CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"; // no I, L, O, U
+const CODE_PATTERN = /^[0-9a-z]{4}(-[0-9a-z]{4}){4}$/i;
+
+/** A random key like K7QF-2MXD-9RTA-4WPB-H3NC (100 bits). */
+export function generateSyncKey(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(20));
+  const chars = Array.from(bytes, b => CODE_ALPHABET[b & 31]).join("");
+  return chars.match(/.{4}/g)!.join("-");
 }
+
+export function normalizeSyncKey(key: string): string {
+  const k = (key ?? "").trim();
+  return CODE_PATTERN.test(k) ? k.toUpperCase() : k;
+}
+
+/** Why this key can't be used, or null if it can. */
+export function syncKeyProblem(key: string): string | null {
+  const k = normalizeSyncKey(key);
+  if (!k) return "Set a sync key first.";
+  if (k.length < 12) return "The sync key must be at least 12 characters.";
+  return null;
+}
+
+// ─── Crypto ───────────────────────────────────────────────────────────────────
+
+const KDF_ITERATIONS = 600_000;
+const keyCache = new Map<string, Promise<{ aes: CryptoKey; address: string }>>();
 
 function toBase64(bytes: Uint8Array): string {
   let s = "";
@@ -96,7 +114,33 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(s);
 }
 
-async function encrypt(key: CryptoKey, payload: object): Promise<Blob> {
+function toBase64Url(bytes: Uint8Array): string {
+  return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function deriveKeys(acc: CloudAccount): Promise<{ aes: CryptoKey; address: string }> {
+  const syncKey = normalizeSyncKey(acc.syncKey);
+  const id = `${acc.tracker}:${acc.userId}:${syncKey}`;
+  let p = keyCache.get(id);
+  if (!p) {
+    p = (async () => {
+      const enc = new TextEncoder();
+      const material = await crypto.subtle.importKey("raw", enc.encode(syncKey), "PBKDF2", false, ["deriveBits"]);
+      const bits = new Uint8Array(await crypto.subtle.deriveBits(
+        { name: "PBKDF2", salt: enc.encode(`anitrack-cloud-v3:${acc.tracker}:${acc.userId}`), iterations: KDF_ITERATIONS, hash: "SHA-256" },
+        material,
+        512
+      ));
+      const aes = await crypto.subtle.importKey("raw", bits.slice(0, 32), "AES-GCM", false, ["encrypt", "decrypt"]);
+      return { aes, address: toBase64Url(bits.slice(32)) };
+    })();
+    keyCache.set(id, p);
+    p.catch(() => keyCache.delete(id));
+  }
+  return p;
+}
+
+async function encrypt(key: CryptoKey, payload: object): Promise<CipherBlob> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(payload))
@@ -104,27 +148,26 @@ async function encrypt(key: CryptoKey, payload: object): Promise<Blob> {
   return { iv: toBase64(iv), data: toBase64(new Uint8Array(encrypted)) };
 }
 
-async function decrypt(key: CryptoKey, blob: Blob): Promise<any> {
+async function decrypt(key: CryptoKey, blob: CipherBlob): Promise<any> {
   const ivBytes = Uint8Array.from(atob(blob.iv), c => c.charCodeAt(0));
   const dataBytes = Uint8Array.from(atob(blob.data), c => c.charCodeAt(0));
   try {
     const decrypted = await crypto.subtle.decrypt({ name: "AES-GCM", iv: ivBytes }, key, dataBytes);
     return JSON.parse(new TextDecoder().decode(decrypted));
   } catch {
-    throw new Error("Could not read the cloud settings of this account.");
+    throw new Error("Could not open the cloud settings with this sync key.");
   }
 }
 
 // ─── Hub ──────────────────────────────────────────────────────────────────────
 
-async function hubRequest(acc: CloudAccount, method: "GET" | "PUT", body?: Blob): Promise<any> {
+async function hubRequest(address: string, method: "GET" | "PUT", body?: CipherBlob): Promise<any> {
   let res: Response;
   try {
-    res = await fetch(`${HUB_URL}/v2/settings`, {
+    res = await fetch(`${HUB_URL}/v3/settings`, {
       method,
       headers: {
-        Authorization: `Bearer ${acc.token}`,
-        "X-Tracker": acc.tracker,
+        Authorization: `Bearer ${address}`,
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
@@ -132,9 +175,10 @@ async function hubRequest(acc: CloudAccount, method: "GET" | "PUT", body?: Blob)
   } catch {
     throw new Error("Could not reach the AniTrack hub.");
   }
-  const tracker = acc.tracker === "mal" ? "MAL" : "AniList";
-  if (res.status === 401) throw new Error(`${tracker} did not accept your login — log in again.`);
-  if (res.status === 502) throw new Error(`The hub could not reach ${tracker} to check your login. Try again.`);
+  if (res.status === 429) {
+    const j = await res.json().catch(() => null);
+    throw new Error(j?.error ?? "The hub is busy, try again later.");
+  }
   if (!res.ok) throw new Error(`Hub error ${res.status}`);
   return res.json();
 }
@@ -184,11 +228,6 @@ function findLocal(library: any[], r: AnimeRef): any | undefined {
   ) ?? library.find(a => a.title_romaji === r.title_romaji);
 }
 
-// Key old versions used for per-anime filters in localStorage (v1 backups).
-function filterKey(titleRomaji: string): string {
-  return `filters_t_${titleRomaji.toLowerCase().replace(/[^a-z0-9]/g, "_")}`;
-}
-
 function sharedSeries(a: any): SharedSeries | null {
   const out: SharedSeries = ref(a);
   let any = false;
@@ -229,46 +268,18 @@ function sharedSettings(settings: Record<string, any>): Record<string, string> {
   return out;
 }
 
-// A v1 backup has no record of which device wrote it, so its paths are dropped
-// rather than risk putting a Mac folder on a Linux PC. Its localStorage
-// filters become the per-anime search fields.
-function fromLegacy(app: any, series: any): CloudData {
-  const c = emptyCloud();
-  if (app) c.shared.settings = sharedSettings(app);
-  if (series) {
-    // One row per anime, keyed like the old localStorage filters
-    const rows = new Map<string, any>();
-    for (const r of Array.isArray(series.db) ? series.db : []) {
-      rows.set(filterKey(r.title_romaji ?? ""), { ...r });
-    }
-    for (const [k, f] of Object.entries<any>(series.filters ?? {})) {
-      if (!f) continue;
-      const row = rows.get(k) ?? { anilist_id: null, mal_id: null, title_romaji: "", _key: k };
-      rows.set(k, {
-        ...row,
-        alt_title: row.alt_title || f.altTitle || null,
-        search_group: f.group || null,
-        search_quality: typeof f.quality === "string" && f.quality !== "1080p" ? f.quality : null,
-        search_keywords: f.keywords || null,
-      });
-    }
-    for (const row of rows.values()) {
-      const entry = sharedSeries(row);
-      if (entry) c.shared.series.push(row._key ? ({ ...entry, _key: row._key } as SharedSeries) : entry);
-    }
-  }
-  return c;
-}
-
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-export async function pushSettings(settings: Record<string, any>, acc: CloudAccount): Promise<void> {
+/** Returns whether the hub keeps settings for good (false: only until it sleeps). */
+export async function pushSettings(settings: Record<string, any>, acc: CloudAccount): Promise<{ persistent: boolean }> {
+  const problem = syncKeyProblem(acc.syncKey);
+  if (problem) throw new Error(problem);
   const deviceId = await getDeviceId();
-  const key = await deriveKey(acc.username);
+  const { aes, address } = await deriveKeys(acc);
 
   // Keep the other devices' entries: read, replace ours, write back.
-  const current = await hubRequest(acc, "GET");
-  const cloud = current.blob ? normalize(await decrypt(key, current.blob)) : emptyCloud();
+  const current = await hubRequest(address, "GET");
+  const cloud = current.blob ? normalize(await decrypt(aes, current.blob)) : emptyCloud();
 
   const library = await fetchLibrary();
   cloud.shared = {
@@ -287,25 +298,21 @@ export async function pushSettings(settings: Record<string, any>, acc: CloudAcco
     paths: library.filter(a => a.download_path).map(a => ({ ...ref(a), path: a.download_path })),
   };
 
-  await hubRequest(acc, "PUT", await encrypt(key, cloud));
+  const res = await hubRequest(address, "PUT", await encrypt(aes, cloud));
+  return { persistent: res?.persistent !== false };
 }
 
 export async function pullSettings(acc: CloudAccount): Promise<PullResult> {
+  const problem = syncKeyProblem(acc.syncKey);
+  if (problem) throw new Error(problem);
   const deviceId = await getDeviceId();
-  const key = await deriveKey(acc.username);
+  const { aes, address } = await deriveKeys(acc);
 
-  const res = await hubRequest(acc, "GET");
-  let cloud: CloudData;
-  if (res.blob) {
-    cloud = normalize(await decrypt(key, res.blob));
-  } else if (res.legacy) {
-    const app = res.legacy.app ? await decrypt(key, res.legacy.app).catch(() => null) : null;
-    const series = res.legacy.series ? await decrypt(key, res.legacy.series).catch(() => null) : null;
-    if (!app && !series) throw new Error("Could not read the old cloud backup of this account.");
-    cloud = fromLegacy(app, series);
-  } else {
-    throw new Error("No cloud settings found for this account.");
+  const res = await hubRequest(address, "GET");
+  if (!res.blob) {
+    throw new Error("No cloud settings for this sync key. Use the same key as on the device you pushed from.");
   }
+  const cloud = normalize(await decrypt(aes, res.blob));
 
   // Paths: this device's own entry, else the newest from the same OS.
   const os = platform();
@@ -330,8 +337,7 @@ export async function pullSettings(acc: CloudAccount): Promise<PullResult> {
   // Per-anime: shared fields everywhere, folder only from the chosen device.
   const updates = new Map<number, Record<string, any>>();
   for (const sr of cloud.shared.series) {
-    const key = (sr as any)._key as string | undefined;
-    const local = key ? library.find(a => filterKey(a.title_romaji) === key) : findLocal(library, sr);
+    const local = findLocal(library, sr);
     if (!local) continue;
     const u: Record<string, any> = {};
     for (const f of SERIES_FIELDS) if (f in sr) u[f] = sr[f] ?? null;

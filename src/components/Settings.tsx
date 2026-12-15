@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import {
   ShieldCheck, FolderOpen,
   Database, Languages, ExternalLink, CheckCircle2, AlertCircle,
-  RefreshCw, Save, Eye, EyeOff, Users, Download, Cloud, CloudUpload, CloudDownload,
+  RefreshCw, Save, Eye, EyeOff, Users, Download, Cloud, CloudUpload, CloudDownload, KeyRound, Copy,
 } from "lucide-react";
 import { Button } from "./ui/Button";
 import { Input } from "./ui/Input";
@@ -17,6 +17,7 @@ interface SettingsProps {
 }
 
 interface TrackerUser {
+  id?: string;
   name: string;
   avatar: string | null;
 }
@@ -91,6 +92,7 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
   // Cloud settings sync state
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [cloudResult, setCloudResult] = useState<string | null>(null);
+  const [showSyncKey, setShowSyncKey] = useState(false);
 
   useEffect(() => {
     const api = (window as any).electronAPI;
@@ -134,7 +136,7 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
       });
       const data = await res.json();
       if (data.data?.Viewer) {
-        setAnilistUser({ name: data.data.Viewer.name, avatar: data.data.Viewer.avatar?.large ?? null });
+        setAnilistUser({ id: String(data.data.Viewer.id), name: data.data.Viewer.name, avatar: data.data.Viewer.avatar?.large ?? null });
         setAnilistVerifyError(null);
       } else {
         setAnilistUser(null);
@@ -225,6 +227,7 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
       if (res.ok) {
         const data = await res.json();
         setMalUser({
+          id: data.id != null ? String(data.id) : undefined,
           name: data.name,
           avatar: data.picture ?? null,
         });
@@ -264,14 +267,51 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
 
   // ─── Save ──────────────────────────────────────────────────────────────────
 
+  // The sync key never leaves this machine except as derived, encrypted data
+  async function cloudAccount() {
+    const { normalizeSyncKey, syncKeyProblem } = await import("../settingsSync");
+    if (!activeUser?.id) throw new Error("Connect and verify AniList or MAL first.");
+    const syncKey = normalizeSyncKey(local.cloud_sync_key ?? "");
+    const problem = syncKeyProblem(syncKey);
+    if (problem) throw new Error(problem);
+    if (syncKey !== settings.cloud_sync_key) {
+      await api.put("/api/settings/cloud_sync_key", { value: syncKey });
+      set("cloud_sync_key", syncKey);
+    }
+    return { tracker: activeTracker as "anilist" | "mal", userId: activeUser.id, syncKey };
+  }
+
+  async function generateSyncKey() {
+    if (local.cloud_sync_key && !confirm(
+      "Replace your sync key? Settings already pushed with the old key can only be opened with the old key."
+    )) return;
+    const { generateSyncKey } = await import("../settingsSync");
+    const key = generateSyncKey();
+    set("cloud_sync_key", key);
+    setShowSyncKey(true);
+    await api.put("/api/settings/cloud_sync_key", { value: key }).catch(() => {});
+    setCloudResult("New sync key created. Copy it and enter it on your other devices — without it nobody can open your cloud settings.");
+  }
+
+  async function copySyncKey() {
+    try {
+      await navigator.clipboard.writeText(local.cloud_sync_key ?? "");
+      setCloudResult("Sync key copied.");
+    } catch {
+      setShowSyncKey(true);
+    }
+  }
+
   async function pushToCloud() {
-    if (!activeToken || !activeUser) return;
+    if (!activeUser) return;
     setCloudSyncing(true);
     setCloudResult(null);
     try {
       const { pushSettings } = await import("../settingsSync");
-      await pushSettings(local, { tracker: activeTracker, token: activeToken, username: activeUser.name });
-      setCloudResult("Settings pushed. Pull on your other devices soon: the free hub forgets uploads after 15 minutes without use.");
+      const { persistent } = await pushSettings(local, await cloudAccount());
+      setCloudResult(persistent
+        ? "Settings pushed to cloud."
+        : "Settings pushed. This hub keeps them only until it goes to sleep, so pull on your other devices soon.");
     } catch (e) {
       setCloudResult(`Push failed: ${e instanceof Error ? e.message : "Unknown error"}`);
     } finally {
@@ -280,12 +320,12 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
   }
 
   async function pullFromCloud() {
-    if (!activeToken || !activeUser) return;
+    if (!activeUser) return;
     setCloudSyncing(true);
     setCloudResult(null);
     try {
       const { pullSettings, LOCAL_ONLY_KEYS } = await import("../settingsSync");
-      const { settings: pulled, pathsFrom } = await pullSettings({ tracker: activeTracker, token: activeToken, username: activeUser.name });
+      const { settings: pulled, pathsFrom } = await pullSettings(await cloudAccount());
       const merged = { ...local };
       for (const [k, v] of Object.entries(pulled)) {
         if (!LOCAL_ONLY_KEYS.has(k)) merged[k] = v;
@@ -342,7 +382,6 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
   }
 
   const activeTracker = local.active_tracker ?? "anilist";
-  const activeToken = activeTracker === "mal" ? local.mal_token : local.anilist_token;
   const activeUser = activeTracker === "mal" ? malUser : anilistUser;
   const syncReady = activeTracker === "anilist" ? !!anilistUser : !!malUser;
 
@@ -676,12 +715,38 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
         {/* ── Cloud Sync ── */}
         <Section icon={<Cloud className="w-5 h-5" />} title="Cloud Settings Sync">
           <p className="text-xs text-zinc-500">
-            Only your AniList/MAL account can read or replace its cloud settings, and login tokens are never uploaded.
+            Settings are encrypted on this device with your sync key before upload. The hub never sees the key or your
+            AniList/MAL login, and nobody can open the cloud copy without the key — keep it somewhere safe.
             Folders, player and torrent client are saved per device, so another computer never overwrites them.
           </p>
           {!activeUser && (
             <p className="text-xs text-amber-400">Connect AniList or MAL first to enable cloud sync.</p>
           )}
+          <div className="space-y-2">
+            <div className="relative">
+              <Input
+                label="Sync Key"
+                type={showSyncKey ? "text" : "password"}
+                value={local.cloud_sync_key ?? ""}
+                onChange={(e) => set("cloud_sync_key", e.target.value)}
+                placeholder="Generate one, or enter the key from your other device"
+                hint="Same key on all your devices. At least 12 characters if you type your own."
+              />
+              <button type="button" onClick={() => setShowSyncKey(v => !v)}
+                className="absolute right-3 top-9 text-zinc-500 hover:text-zinc-300 transition-colors no-drag">
+                {showSyncKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            <div className="flex gap-2">
+              <Button variant="secondary" size="sm" icon={<KeyRound className="w-3.5 h-3.5" />} onClick={generateSyncKey}>
+                Generate Key
+              </Button>
+              <Button variant="secondary" size="sm" icon={<Copy className="w-3.5 h-3.5" />} onClick={copySyncKey}
+                disabled={!local.cloud_sync_key}>
+                Copy Key
+              </Button>
+            </div>
+          </div>
           <div className="flex gap-3">
             <Button variant="secondary" size="sm" loading={cloudSyncing} disabled={!activeUser || cloudSyncing}
               icon={<CloudUpload className="w-3.5 h-3.5" />}
@@ -695,7 +760,7 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
             </Button>
           </div>
           {cloudResult && (
-            <p className={`text-xs pl-0.5 ${cloudResult.includes("failed") || cloudResult.includes("Failed") ? "text-red-400" : "text-emerald-400"}`}>
+            <p className={`text-xs pl-0.5 ${/failed/i.test(cloudResult) ? "text-red-400" : "text-emerald-400"}`}>
               {cloudResult}
             </p>
           )}
