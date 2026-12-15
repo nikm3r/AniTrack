@@ -270,8 +270,8 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
     setCloudResult(null);
     try {
       const { pushSettings } = await import("../settingsSync");
-      await pushSettings(local, activeToken, activeUser.name);
-      setCloudResult("Settings pushed to cloud successfully.");
+      await pushSettings(local, { tracker: activeTracker, token: activeToken, username: activeUser.name });
+      setCloudResult("Settings pushed. Pull on your other devices soon: the free hub forgets uploads after 15 minutes without use.");
     } catch (e) {
       setCloudResult(`Push failed: ${e instanceof Error ? e.message : "Unknown error"}`);
     } finally {
@@ -284,17 +284,19 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
     setCloudSyncing(true);
     setCloudResult(null);
     try {
-      const { pullSettings } = await import("../settingsSync");
-      const pulled = await pullSettings(activeToken, activeUser.name);
-      const KEEP_LOCAL = ["base_folder", "torrent_client_path", "player_executable_path", "player_executable"];
+      const { pullSettings, LOCAL_ONLY_KEYS } = await import("../settingsSync");
+      const { settings: pulled, pathsFrom } = await pullSettings({ tracker: activeTracker, token: activeToken, username: activeUser.name });
       const merged = { ...local };
       for (const [k, v] of Object.entries(pulled)) {
-        if (!KEEP_LOCAL.includes(k)) merged[k] = v;
+        if (!LOCAL_ONLY_KEYS.has(k)) merged[k] = v;
       }
       setLocal(merged);
       await onSave(merged);
-      setCloudResult("Settings pulled and applied. Reloading…");
-      setTimeout(() => window.location.reload(), 1200);
+      const paths = pathsFrom === "this-device" ? "Folders and player from this device's last push."
+        : pathsFrom === "same-os" ? "Folders and player from another device with the same OS."
+        : "Folders and player kept as they are (none saved for this OS yet).";
+      setCloudResult(`Settings pulled and applied. ${paths} Reloading…`);
+      setTimeout(() => window.location.reload(), 2500);
     } catch (e) {
       setCloudResult(`Pull failed: ${e instanceof Error ? e.message : "Unknown error"}`);
     } finally {
@@ -674,8 +676,8 @@ export function Settings({ settings, onSave, saving, onSyncComplete }: SettingsP
         {/* ── Cloud Sync ── */}
         <Section icon={<Cloud className="w-5 h-5" />} title="Cloud Settings Sync">
           <p className="text-xs text-zinc-500">
-            Settings are encrypted with your tracker token before upload — the server never sees plaintext.
-            Machine-specific paths (base folder, player, torrent client) are never synced.
+            Only your AniList/MAL account can read or replace its cloud settings, and login tokens are never uploaded.
+            Folders, player and torrent client are saved per device, so another computer never overwrites them.
           </p>
           {!activeUser && (
             <p className="text-xs text-amber-400">Connect AniList or MAL first to enable cloud sync.</p>
